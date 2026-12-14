@@ -1,52 +1,85 @@
-name: iOS starter workflow
+name: Build FullView IPA
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [main]
   pull_request:
-    branches: [ "main" ]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
-    name: Build and Test default scheme using any available iPhone simulator
     runs-on: macos-latest
-
+    timeout-minutes: 20
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-      - name: Set Default Scheme
-        run: |
-          scheme_list=$(xcodebuild -list -json | tr -d "\n")
-          default=$(echo $scheme_list | ruby -e "require 'json'; puts JSON.parse(STDIN.gets)['project']['targets'][0]")
-          echo $default | cat >default
-          echo Using default scheme: $default
-      - name: Build
-        env:
-          scheme: ${{ 'default' }}
-          platform: ${{ 'iOS' }}
-        run: |
-          # xcrun xctrace returns via stderr, not the expected stdout (see https://developer.apple.com/forums/thread/663959)
-          device=`xcrun xctrace list devices 2>&1 | grep -oE 'iPhone.*?[^\(]+' | head -1 | awk '{$1=$1;print}' | sed -e "s/ Simulator$//"`
-          if [ $scheme = default ]; then scheme=$(cat default); fi
-          if [ "`ls -A | grep -i \\.xcworkspace\$`" ]; then filetype_parameter="workspace" && file_to_build="`ls -A | grep -i \\.xcworkspace\$`"; else filetype_parameter="project" && file_to_build="`ls -A | grep -i \\.xcodeproj\$`"; fi
-          file_to_build=`echo $file_to_build | awk '{$1=$1;print}'`
-          xcodebuild clean build \
-          -project FullView.xcodeproj \
-          -scheme FullView \
-          -configuration Release \
-          -sdk iphoneos \
-          CODE_SIGNING_ALLOWED=NO \
-          BUILD_DIR="$PWD/build" \
-          BUILD_ROOT="$PWD/build" \
-          INFOPLIST_FILE="Info.plist"
-      - name: Package unsigned IPA
-        run: |
-          mkdir -p build/ipa/Payload
-          cp -R build/Release-iphoneos/FullView.app build/ipa/Payload/
-          cd build/ipa
-          zip -qr FullView-unsigned.ipa Payload
-      - name: Upload unsigned IPA as artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          name: FullView-unsigned.ipa
-          path: build/ipa/FullView-unsigned.ipa
+          persist-credentials: false
+
+      - name: Generate project from Swift sources
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          set -euo pipefail
+          command -v xcodegen || brew install xcodegen
+          cat > project.yml <<'SPEC'
+          name: FullView
+          targets:
+            FullView:
+              type: application
+              platform: iOS
+              deploymentTarget: "15.0"
+              sources:
+                - path: .
+                  includes:
+                    - "*.swift"
+                    - "**/*.swift"
+                    - "**/*.xcassets"
+                  excludes:
+                    - "**/Package.swift"
+                    - "Package.swift"
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.cxxk.FullView
+                  INFOPLIST_FILE: Info.plist
+                  SWIFT_VERSION: "5.0"
+                  TARGETED_DEVICE_FAMILY: "1,2"
+          SPEC
+          xcodegen generate
+
+      - name: Build for iPhone and iPad
+        run: |
+          set -euo pipefail
+          # The original project didn't bundle a storyboard. Use a blank launch screen.
+          python3 - <<'PYTHON'
+          import pathlib, plistlib
+          path = pathlib.Path("Info.plist")
+          info = plistlib.loads(path.read_bytes())
+          if info.get("UILaunchStoryboardName") == "LaunchScreen":
+              del info["UILaunchStoryboardName"]
+              info.setdefault("UILaunchScreen", {})
+          path.write_bytes(plistlib.dumps(info))
+          PYTHON
+          xcodebuild -project FullView.xcodeproj -target FullView \
+            -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO \
+            CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/Payload" build
+
+      - name: Verify and package unsigned IPA
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          app=Payload/FullView.app
+          plutil -lint "$app/Info.plist"
+          xcrun lipo "$app/FullView" -verify_arch arm64
+          zip -qry FullView-unsigned.ipa "$app"
+          unzip -tq FullView-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FullView-unsigned
+          path: ${{ runner.temp }}/FullView-unsigned.ipa
+          if-no-files-found: error
+          compression-level: 0
