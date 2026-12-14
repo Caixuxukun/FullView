@@ -96,7 +96,8 @@ jobs:
           plutil -lint "$app/Info.plist"
           xcrun lipo "$app/FullView" -verify_arch arm64
           codesign --verify --strict "$app"
-          codesign -d --entitlements - "$app" > embedded.plist
+          codesign -d --entitlements :embedded.plist "$app"
+          plutil -lint embedded.plist
           python3 - <<'PYTHON'
           import plistlib
           with open("embedded.plist", "rb") as f:

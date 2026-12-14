@@ -146,7 +146,7 @@ private final class TouchSurface: UIView {
 }
 
 // MARK: –– 浏览器控制器
-class BrowserViewController: UIViewController, WKNavigationDelegate, UITextFieldDelegate, UIGestureRecognizerDelegate {
+class BrowserViewController: UIViewController, WKNavigationDelegate, UITextFieldDelegate {
     private let surface = TouchSurface(frame: .zero)
     private var webView: WKWebView!
     private var urlTextField: UITextField!
@@ -180,13 +180,6 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, UITextField
         surface.browser = webView
         view.addSubview(surface)
 
-        let toggle = UILongPressGestureRecognizer(target: self, action: #selector(toggleInput(_:)))
-        toggle.minimumPressDuration = 1
-        toggle.delegate = self
-        toggle.cancelsTouchesInView = false
-        toggle.delaysTouchesEnded = false
-        view.addGestureRecognizer(toggle)
-
         // —— 新增：在中间创建一个 UITextField —— //
         urlTextField = UITextField()
         urlTextField.borderStyle = .roundedRect
@@ -207,16 +200,8 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, UITextField
         ])
     }
 
-    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        let point = touch.location(in: view)
-        return point.x < 64 && point.y < 64 && urlTextField.alpha == 0
-    }
-
-    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
-                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
-
-    @objc private func toggleInput(_ gesture: UILongPressGestureRecognizer) {
-        guard gesture.state == .began else { return }
+    func toggleInput() {
+        guard urlTextField.alpha == 0 else { return }
         surface.cancelAll()
         surface.isHidden.toggle()
         let label = UILabel()
@@ -274,6 +259,59 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, UITextField
     }
 }
 
+// Observe after normal dispatch. No recognizer competes with gameplay or delays touches.
+final class FullViewWindow: UIWindow {
+    private var corners: [ObjectIdentifier: CGPoint] = [:]
+    private var firstDown: TimeInterval = 0
+    private var pending: Timer?
+
+    private func resetHold() {
+        pending?.invalidate()
+        pending = nil
+        corners.removeAll()
+    }
+
+    override func sendEvent(_ event: UIEvent) {
+        super.sendEvent(event)
+        guard event.type == .touches, let touches = event.allTouches else { return }
+        if corners.isEmpty && !touches.contains(where: { $0.phase == .began }) { return }
+        guard touches.count <= 2 else { resetHold(); return }
+
+        for touch in touches {
+            let key = ObjectIdentifier(touch)
+            let p = touch.location(in: self)
+            guard touch.type == .direct, p.y <= 48, p.x <= 48 || p.x >= bounds.width - 48 else {
+                resetHold()
+                return
+            }
+            switch touch.phase {
+            case .began:
+                if corners.isEmpty { firstDown = touch.timestamp }
+                guard abs(touch.timestamp - firstDown) <= 0.35 else { resetHold(); return }
+                corners[key] = p
+            case .stationary, .moved:
+                guard let start = corners[key], hypot(p.x - start.x, p.y - start.y) <= 8 else {
+                    resetHold()
+                    return
+                }
+            default:
+                resetHold()
+                return
+            }
+        }
+        guard corners.count == 2, pending == nil else { return }
+        let mid = bounds.midX
+        guard corners.values.contains(where: { $0.x < mid }),
+              corners.values.contains(where: { $0.x > mid }) else { resetHold(); return }
+        pending = Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            self.resetHold()
+            guard UIApplication.shared.applicationState == .active else { return }
+            (self.rootViewController as? BrowserViewController)?.toggleInput()
+        }
+    }
+}
+
 // MARK: –– 应用入口
 @main
 class AppDelegate: UIResponder, UIApplicationDelegate {
@@ -283,7 +321,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
       _ application: UIApplication,
       didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
-        window = UIWindow(frame: UIScreen.main.bounds)
+        window = FullViewWindow(frame: UIScreen.main.bounds)
         window?.rootViewController = BrowserViewController()
         window?.makeKeyAndVisible()
         return true
