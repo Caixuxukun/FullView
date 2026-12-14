@@ -86,23 +86,29 @@ jobs:
             -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO \
             CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/Payload" build
 
-      - name: Verify and package unsigned IPA
+      - name: Ad-hoc sign, verify embedded entitlements and package IPA
         run: |
           set -euo pipefail
-          cp FullView.entitlements "$RUNNER_TEMP/"
+          codesign --force --sign - --timestamp=none --generate-entitlement-der \
+            --entitlements FullView.entitlements "$RUNNER_TEMP/Payload/FullView.app"
           cd "$RUNNER_TEMP"
           app=Payload/FullView.app
           plutil -lint "$app/Info.plist"
           xcrun lipo "$app/FullView" -verify_arch arm64
-          zip -qry FullView-unsigned.ipa "$app"
-          unzip -tq FullView-unsigned.ipa
+          codesign --verify --strict "$app"
+          codesign -d --entitlements - "$app" > embedded.plist
+          python3 - <<'PYTHON'
+          import plistlib
+          with open("embedded.plist", "rb") as f:
+              if plistlib.load(f).get("com.apple.developer.kernel.increased-memory-limit") is not True:
+                  raise SystemExit("Missing increased-memory-limit entitlement")
+          PYTHON
+          zip -qry FullView.ipa "$app"
+          unzip -tq FullView.ipa
 
       - uses: actions/upload-artifact@v4
         with:
-          name: FullView-unsigned
-          # Include the entitlements for use when signing the unsigned IPA.
-          path: |
-            ${{ runner.temp }}/FullView-unsigned.ipa
-            ${{ runner.temp }}/FullView.entitlements
+          name: FullView
+          path: ${{ runner.temp }}/FullView.ipa
           if-no-files-found: error
           compression-level: 0

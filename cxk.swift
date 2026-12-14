@@ -1,8 +1,153 @@
 import UIKit
 import WebKit
 
+// Capture contacts before WKWebView can also deliver them as browser gestures.
+private final class TouchSurface: UIView {
+    weak var browser: WKWebView?
+    private var ids: [ObjectIdentifier: Int] = [:]
+    private var nextID = 2
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isMultipleTouchEnabled = true
+        isOpaque = false
+        backgroundColor = .clear
+        NotificationCenter.default.addObserver(self, selector: #selector(cancelAll),
+            name: UIApplication.willResignActiveNotification, object: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc func cancelAll() {
+        guard !ids.isEmpty else { return }
+        ids.removeAll()
+        browser?.evaluateJavaScript("window.__fullViewInput?.('cancel', [])", completionHandler: nil)
+    }
+
+    private func send(_ phase: String, _ touches: Set<UITouch>) {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        var rows = [[Double]]()
+
+        for touch in touches {
+            let key = ObjectIdentifier(touch)
+            if phase == "start" {
+                ids[key] = nextID
+                nextID += 1
+            }
+            guard let id = ids[key] else { continue }
+            let p = touch.location(in: self)
+            let pressure = touch.maximumPossibleForce > 0 ? touch.force / touch.maximumPossibleForce : 0.5
+            rows.append([Double(id), Double(p.x / bounds.width), Double(p.y / bounds.height),
+                         Double(touch.majorRadius / bounds.width), Double(pressure),
+                         touch.timestamp * 1000])
+            if phase == "end" || phase == "cancel" { ids.removeValue(forKey: key) }
+        }
+        guard !rows.isEmpty, let data = try? JSONSerialization.data(withJSONObject: rows) else { return }
+        let json = String(decoding: data, as: UTF8.self)
+        browser?.evaluateJavaScript("window.__fullViewInput?.('\(phase)', \(json))", completionHandler: nil)
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { send("start", touches) }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { send("move", touches) }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { send("end", touches) }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { send("cancel", touches) }
+
+    static let script = #"""
+(() => {
+  const active = new Map();
+  const opts = { bubbles: true, composed: true, cancelable: true };
+  function hit(x, y) {
+    let win = window, target, ox = 0, oy = 0;
+    for (;;) {
+      const doc = win.document;
+      target = doc.elementFromPoint(x - ox, y - oy) || doc.documentElement;
+      if (!target || target.tagName !== 'IFRAME' || !target.contentDocument) break;
+      const rect = target.getBoundingClientRect();
+      ox += rect.left + target.clientLeft;
+      oy += rect.top + target.clientTop;
+      win = target.contentWindow;
+    }
+    return {win, target, ox, oy};
+  }
+
+  // Some WebKit versions expose TouchEvent without a usable constructor.
+  function touchEvent(win, type, fields) {
+    try {
+      const e = new win.TouchEvent(type, {...opts, ...fields});
+      if (e.changedTouches.length) return e;
+    } catch {}
+    const e = new win.Event(type, opts);
+    for (const [key, list] of Object.entries(fields)) {
+      list.item = i => list[i] || null;
+      Object.defineProperty(e, key, {value: list});
+    }
+    return e;
+  }
+
+  window.__fullViewInput = (phase, rows) => {
+    const ending = phase === 'end' || phase === 'cancel';
+    const viewport = window.visualViewport;
+    const w = viewport?.width || innerWidth, h = viewport?.height || innerHeight;
+    const groups = new Map(), now = performance.now();
+    if (phase === 'cancel' && !rows.length) rows = Array.from(active.values(), s => s.row);
+    for (const row of rows) {
+      const [id, u, v, radius, force, nativeTime] = row;
+      const x = u * w, y = v * h;
+      if (phase === 'start') {
+        const s = hit(x, y);
+        if (!s.target) continue;
+        for (const other of active.values()) other.tap = false;
+        Object.assign(s, {x, y, start: now, primary: !active.size, tap: !active.size});
+        active.set(id, s);
+      }
+      const s = active.get(id);
+      if (!s) continue;
+      const {target, win, ox, oy} = s;
+      s.row = row;
+      if (Math.hypot(x-s.x, y-s.y) > 10) s.tap = false;
+      const clientX = x - ox, clientY = y - oy;
+      const pos = {clientX, clientY, screenX: x, screenY: y};
+      const r = Math.max(1, radius * w);
+      const point = {...pos, identifier: id, target, pageX: clientX + win.scrollX,
+        pageY: clientY + win.scrollY, radiusX: r, radiusY: r, rotationAngle: 0,
+        force: ending ? 0 : force};
+      try { s.touch = new win.Touch(point); } catch { s.touch = point; }
+      if (ending) active.delete(id);
+      if (!groups.has(target)) groups.set(target, []);
+      groups.get(target).push(s);
+      const type = {start:'pointerdown', move:'pointermove', end:'pointerup', cancel:'pointercancel'}[phase];
+      if (win.PointerEvent) {
+        const e = new win.PointerEvent(type, {...opts, ...pos, pointerId: id, pointerType:'touch',
+          isPrimary: s.primary, width: r*2, height: r*2, pressure: point.force,
+          buttons: ending ? 0 : 1, button: phase === 'move' ? -1 : 0});
+        Object.defineProperty(e, "nativeTimeStamp", {value: nativeTime});
+        if (!target.dispatchEvent(e)) s.tap = false;
+      }
+    }
+    for (const [target, changed] of groups) {
+      const {win} = changed[0];
+      const touches = Array.from(active.values()).filter(s => s.win === win).map(s => s.touch);
+      const e = touchEvent(win, 'touch' + phase, {touches,
+        targetTouches: touches.filter(t => t.target === target),
+        changedTouches: changed.map(s => s.touch)});
+      Object.defineProperty(e, 'nativeTimeStamp', {value: Math.max(...changed.map(s => s.row[5]))});
+      if (!target.dispatchEvent(e)) for (const s of changed) s.tap = false;
+      for (const s of changed) {
+        if (phase === 'end' && s.tap && now - s.start < 600 && target.isConnected) {
+          target.dispatchEvent(new win.MouseEvent('click', {...opts, view: win, detail: 1,
+            clientX: s.touch.clientX, clientY: s.touch.clientY, button: 0}));
+        }
+      }
+    }
+  };
+  window.addEventListener('pagehide', () => active.clear());
+})();
+"""#
+}
+
 // MARK: –– 浏览器控制器
-class BrowserViewController: UIViewController, WKNavigationDelegate, UITextFieldDelegate {
+class BrowserViewController: UIViewController, WKNavigationDelegate, UITextFieldDelegate, UIGestureRecognizerDelegate {
+    private let surface = TouchSurface(frame: .zero)
     private var webView: WKWebView!
     private var urlTextField: UITextField!
 
@@ -16,7 +161,10 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, UITextField
         super.viewDidLoad()
 
         // 3. 全屏创建 WKWebView
-        webView = WKWebView(frame: view.bounds)
+        let config = WKWebViewConfiguration()
+        config.userContentController.addUserScript(WKUserScript(source: TouchSurface.script,
+            injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        webView = WKWebView(frame: view.bounds, configuration: config)
         webView.navigationDelegate = self
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
 
@@ -27,6 +175,17 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, UITextField
             automaticallyAdjustsScrollViewInsets = false
         }
         view.addSubview(webView)
+        surface.frame = view.bounds
+        surface.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        surface.browser = webView
+        view.addSubview(surface)
+
+        let toggle = UILongPressGestureRecognizer(target: self, action: #selector(toggleInput(_:)))
+        toggle.minimumPressDuration = 1
+        toggle.delegate = self
+        toggle.cancelsTouchesInView = false
+        toggle.delaysTouchesEnded = false
+        view.addGestureRecognizer(toggle)
 
         // —— 新增：在中间创建一个 UITextField —— //
         urlTextField = UITextField()
@@ -47,6 +206,35 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, UITextField
             urlTextField.heightAnchor.constraint(equalToConstant: 40)
         ])
     }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        let point = touch.location(in: view)
+        return point.x < 64 && point.y < 64 && urlTextField.alpha == 0
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+
+    @objc private func toggleInput(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        surface.cancelAll()
+        surface.isHidden.toggle()
+        let label = UILabel()
+        label.text = surface.isHidden ? "  WebKit 触控  " : "  原生触控  "
+        label.textColor = .white
+        label.backgroundColor = UIColor.black.withAlphaComponent(0.75)
+        label.sizeToFit()
+        label.center = view.center
+        view.addSubview(label)
+        UIView.animate(withDuration: 0.3, delay: 0.8, options: [], animations: {
+            label.alpha = 0
+        }, completion: { _ in label.removeFromSuperview() })
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        surface.cancelAll()
+    }
+
     func webView(_ webView: WKWebView,
                  decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
