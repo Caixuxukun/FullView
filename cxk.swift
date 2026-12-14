@@ -21,36 +21,60 @@ private final class TouchSurface: UIView {
     @objc func cancelAll() {
         guard !ids.isEmpty else { return }
         ids.removeAll()
+        lastSample.removeAll()
         browser?.evaluateJavaScript("window.__fullViewInput?.('cancel', [])", completionHandler: nil)
     }
 
-    private func send(_ phase: String, _ touches: Set<UITouch>) {
+    // Each UIKit callback can contain several hardware samples per finger.
+    // Pass them across the WebKit boundary together, without a display timer.
+    private enum Phase: Int { case start, move, end, cancel }
+    private var lastSample: [Int: TimeInterval] = [:]
+
+    private func send(_ phase: Phase, _ touches: Set<UITouch>, _ event: UIEvent?) {
         guard bounds.width > 0, bounds.height > 0 else { return }
         var rows = [[Double]]()
-
         for touch in touches {
             let key = ObjectIdentifier(touch)
-            if phase == "start" {
+            if phase == .start {
                 ids[key] = nextID
                 nextID += 1
             }
             guard let id = ids[key] else { continue }
-            let p = touch.location(in: self)
-            let pressure = touch.maximumPossibleForce > 0 ? touch.force / touch.maximumPossibleForce : 0.5
-            rows.append([Double(id), Double(p.x / bounds.width), Double(p.y / bounds.height),
-                         Double(touch.majorRadius / bounds.width), Double(pressure),
-                         touch.timestamp * 1000])
-            if phase == "end" || phase == "cancel" { ids.removeValue(forKey: key) }
+            var samples = event?.coalescedTouches(for: touch) ?? []
+            if samples.isEmpty || samples.last!.timestamp < touch.timestamp {
+                samples.append(touch)
+            }
+            for (index, sample) in samples.enumerated() {
+                let kind: Phase
+                if phase == .start && index == 0 {
+                    kind = .start
+                } else if (phase == .end || phase == .cancel) && index == samples.count - 1 {
+                    kind = phase
+                } else {
+                    kind = .move
+                    if let previous = lastSample[id], sample.timestamp <= previous { continue }
+                }
+                let p = sample.preciseLocation(in: self)
+                let pressure = sample.maximumPossibleForce > 0 ? sample.force / sample.maximumPossibleForce : 0.5
+                rows.append([Double(id), Double(p.x / bounds.width), Double(p.y / bounds.height),
+                             Double(sample.majorRadius / bounds.width), Double(pressure),
+                             sample.timestamp * 1000, Double(kind.rawValue)])
+                lastSample[id] = sample.timestamp
+            }
+            if phase == .end || phase == .cancel {
+                ids.removeValue(forKey: key)
+                lastSample.removeValue(forKey: id)
+            }
         }
         guard !rows.isEmpty, let data = try? JSONSerialization.data(withJSONObject: rows) else { return }
         let json = String(decoding: data, as: UTF8.self)
-        browser?.evaluateJavaScript("window.__fullViewInput?.('\(phase)', \(json))", completionHandler: nil)
+        browser?.evaluateJavaScript("window.__fullViewSamples?.(\(json))", completionHandler: nil)
     }
 
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { send("start", touches) }
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { send("move", touches) }
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { send("end", touches) }
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { send("cancel", touches) }
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { send(.start, touches, event) }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { send(.move, touches, event) }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { send(.end, touches, event) }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { send(.cancel, touches, event) }
 
     static let script = #"""
 (() => {
@@ -83,6 +107,20 @@ private final class TouchSurface: UIView {
     }
     return e;
   }
+
+  // Dispatch every real sample once, including to clients that only listen
+  // for pointermove. Keep simultaneous fingers in one changedTouches list.
+  const phases = ['start', 'move', 'end', 'cancel'];
+  window.__fullViewSamples = rows => {
+    rows.sort((a,b) => a[5] - b[5] || a[6] - b[6] || a[0] - b[0]);
+    for (let i = 0; i < rows.length;) {
+      const time = rows[i][5], kind = rows[i][6];
+      let j = i + 1;
+      while (j < rows.length && rows[j][5] === time && rows[j][6] === kind) ++j;
+      window.__fullViewInput(phases[kind], rows.slice(i, j));
+      i = j;
+    }
+  };
 
   window.__fullViewInput = (phase, rows) => {
     const ending = phase === 'end' || phase === 'cancel';
