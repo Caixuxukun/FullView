@@ -19,6 +19,34 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Generate app metadata and signing entitlements
+        run: |
+          python3 - <<'PYTHON'
+          import plistlib
+          from pathlib import Path
+
+          info = {
+              "CFBundleIdentifier": "com.cxxk.FullView",
+              "CFBundleName": "FullView",
+              "CFBundleExecutable": "FullView",
+              "CFBundleVersion": "1",
+              "CFBundleShortVersionString": "1.0",
+              "LSRequiresIPhoneOS": True,
+              "UIRequiresFullScreen": True,
+              "NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True},
+              "GCSupportsGameMode": True,
+              "LSApplicationCategoryType": "public.app-category.games",
+              "UIDeviceFamily": [1, 2],
+              "UILaunchScreen": {},
+          }
+          entitlements = {
+              "com.apple.developer.kernel.increased-memory-limit": True,
+          }
+          Path("Info.plist").write_bytes(plistlib.dumps(info))
+          Path("FullView.entitlements").write_bytes(plistlib.dumps(entitlements))
+          PYTHON
+          plutil -lint Info.plist FullView.entitlements
+
       - name: Generate project from Swift sources
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -45,6 +73,7 @@ jobs:
                 base:
                   PRODUCT_BUNDLE_IDENTIFIER: com.cxxk.FullView
                   INFOPLIST_FILE: Info.plist
+                  CODE_SIGN_ENTITLEMENTS: FullView.entitlements
                   SWIFT_VERSION: "5.0"
                   TARGETED_DEVICE_FAMILY: "1,2"
           SPEC
@@ -53,16 +82,6 @@ jobs:
       - name: Build for iPhone and iPad
         run: |
           set -euo pipefail
-          # The original project didn't bundle a storyboard. Use a blank launch screen.
-          python3 - <<'PYTHON'
-          import pathlib, plistlib
-          path = pathlib.Path("Info.plist")
-          info = plistlib.loads(path.read_bytes())
-          if info.get("UILaunchStoryboardName") == "LaunchScreen":
-              del info["UILaunchStoryboardName"]
-              info.setdefault("UILaunchScreen", {})
-          path.write_bytes(plistlib.dumps(info))
-          PYTHON
           xcodebuild -project FullView.xcodeproj -target FullView \
             -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO \
             CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/Payload" build
@@ -70,6 +89,7 @@ jobs:
       - name: Verify and package unsigned IPA
         run: |
           set -euo pipefail
+          cp FullView.entitlements "$RUNNER_TEMP/"
           cd "$RUNNER_TEMP"
           app=Payload/FullView.app
           plutil -lint "$app/Info.plist"
@@ -80,6 +100,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: FullView-unsigned
-          path: ${{ runner.temp }}/FullView-unsigned.ipa
+          # Include the entitlements for use when signing the unsigned IPA.
+          path: |
+            ${{ runner.temp }}/FullView-unsigned.ipa
+            ${{ runner.temp }}/FullView.entitlements
           if-no-files-found: error
           compression-level: 0
